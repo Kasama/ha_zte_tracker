@@ -75,12 +75,13 @@ def test_parental_control_profile_is_gated_to_f680_only() -> None:
         assert "tag_parentctrl_data" not in zte_client_module._MODELS[model]
 
 
-def test_setup_session_sets_headers_and_mesh_preflight() -> None:
-    """Mesh topology should prime the session like a browser."""
+@pytest.mark.parametrize("model, mesh_topology", [("F6640", True), ("F6600P", False)])
+def test_setup_session_sets_headers_and_browser_preflight(model, mesh_topology) -> None:
+    """Mesh topology and the F6600P dashboard need a browser-style session."""
     fake_session = MagicMock()
     fake_session.headers = {}
     fake_session.get = Mock()
-    client = _make_client(mesh_topology=True)
+    client = _make_client(model, mesh_topology=mesh_topology)
 
     with patch.object(zte_client_module, "Session", return_value=fake_session):
         client._setup_session()
@@ -253,6 +254,71 @@ def test_get_devices_response_combines_sources_and_handles_errors() -> None:
 
     client.get_lan_devices = Mock(side_effect=RuntimeError("boom"))
     assert client.get_devices_response() is None
+
+
+@pytest.mark.parametrize("lan_failed", [True, False])
+def test_f6600p_dashboard_fills_failed_client_tables(lan_failed) -> None:
+    client = _make_client("F6600P")
+    client.session = MagicMock()
+    legacy_devices = [{"MACAddress": "AA:BB:CC:00:00:03"}]
+    client.get_lan_devices = Mock(return_value=None if lan_failed else legacy_devices)
+    client.get_wifi_devices = Mock(return_value=None)
+    client.session.get.side_effect = [
+        _response(),
+        _response(text=(
+            "<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR>"
+            "<OBJ_ACCESSDEV_INFO_ID><Instance>"
+            "<ParaName>MACAddress</ParaName><ParaValue>aa:bb:cc:00:00:01</ParaValue>"
+            "<ParaName>InterfaceClass</ParaName><ParaValue>Ethernet</ParaValue>"
+            "</Instance></OBJ_ACCESSDEV_INFO_ID>"
+            "<OBJ_WLAN_AD_ID><Instance>"
+            "<ParaName>MACAddress</ParaName><ParaValue>aa:bb:cc:00:00:02</ParaValue>"
+            "<ParaName>InterfaceClass</ParaName><ParaValue>5GHz</ParaValue>"
+            "<ParaName>SSIDName</ParaName><ParaValue>Test Wi-Fi</ParaValue>"
+            "</Instance></OBJ_WLAN_AD_ID></ajax_response_xml_root>"
+        )),
+    ]
+
+    lan, wifi = client.get_devices_response()
+
+    if lan_failed:
+        assert lan["MACAddress"] == "AA:BB:CC:00:00:01"
+        assert lan["NetworkType"] == "LAN"
+    else:
+        assert lan == legacy_devices[0]
+    assert wifi["MACAddress"] == "AA:BB:CC:00:00:02"
+    assert wifi["NetworkType"] == "WLAN"
+    assert wifi["Port"] == "Test Wi-Fi"
+    assert client.statusmsg == "OK"
+    root, data = [call.args[0] for call in client.session.get.call_args_list]
+    assert root == f"{client.base_url}/"
+    assert data.startswith(f"{root}?_type=menuData&_tag=bch_deviceinfo_lua.lua&_=")
+
+
+@pytest.mark.parametrize("model, legacy_result", [("F6600P", []), ("F6745Q", None)])
+def test_dashboard_not_used_for_successful_legacy_reads_or_other_models(model, legacy_result) -> None:
+    client = _make_client(model)
+    client.session = MagicMock()
+    client.get_lan_devices = Mock(return_value=legacy_result)
+    client.get_wifi_devices = Mock(return_value=legacy_result)
+
+    assert client.get_devices_response() == legacy_result
+    client.session.get.assert_not_called()
+
+
+@pytest.mark.parametrize("error", ["SessionTimeout", "SUCC"])
+def test_f6600p_dashboard_error_or_missing_tables_is_not_an_empty_device_list(error) -> None:
+    client = _make_client("F6600P")
+    client.session = MagicMock()
+    client.get_lan_devices = Mock(return_value=None)
+    client.get_wifi_devices = Mock(return_value=None)
+    client.session.get.side_effect = [
+        _response(),
+        _response(text=f"<ajax_response_xml_root><IF_ERRORSTR>{error}</IF_ERRORSTR></ajax_response_xml_root>"),
+    ]
+
+    assert client.get_devices_response() is None
+    assert "Failed to get dashboard devices" in client.statusmsg
 
 
 def test_get_lan_devices_uses_menu_view_and_reports_failures() -> None:

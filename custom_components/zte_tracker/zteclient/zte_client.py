@@ -135,12 +135,16 @@ _MODELS["F8748"] = {
     "parse_wan_traffic": True,
 }
 # Distinct model, not a plain F6640 alias: only confirmed units expose GPON optical diagnostics, so tag_pon_optical_* stays opt-in per model.
-_MODELS["F6600P"] = {
+_MODELS["F6745Q"] = {
     **_MODELS["F6640"],
     "tag_pon_optical_view": "ponopticalinfo&Menu3Location=0",
     "tag_pon_optical_data": "optical_info_lua.lua",
 }
-_MODELS["F6745Q"] = _MODELS["F6600P"]
+_MODELS["F6600P"] = {
+    **_MODELS["F6745Q"],
+    # V9.1.10P4N9 serves both client tables on its dashboard instead.
+    "tag_dashboard_devices": "bch_deviceinfo_lua.lua",
+}
 # H6745 V3 (Open Fiber / Italian firmware V3.0.0P9_IT). Same LAN/WLAN scripts
 # as H288A, but the WAN status page is ethSfpWanStatus (ethWanStatus does not
 # exist on this firmware) and wan_internet_lua.lua returns several instances,
@@ -380,11 +384,8 @@ class zteClient:
             )
             return
 
-        if self.mesh_topology:
-            # Mesh topology requires browser-like session initialization:
-            # 1. Page load to set cookies (_TESTCOOKIESUPPORT / SID)
-            # 2. XHR headers for subsequent API calls
-            # Without this, topology endpoint returns SessionTimeout.
+        if self.mesh_topology or self.paths.get("tag_dashboard_devices"):
+            # Topology and dashboard reads use browser-style cookies and XHR headers.
             try:
                 self.session.get(
                     f"{self.base_url}/", verify=self.verify_ssl, timeout=10
@@ -719,6 +720,14 @@ class zteClient:
             lan_devices = self.get_lan_devices()
             wifi_devices = self.get_wifi_devices()
 
+            tag = self.paths.get("tag_dashboard_devices")
+            if tag and (lan_devices is None or wifi_devices is None):
+                dashboard_lan, dashboard_wifi = self._get_dashboard_devices(tag)
+                if lan_devices is None:
+                    lan_devices = dashboard_lan
+                if wifi_devices is None:
+                    wifi_devices = dashboard_wifi
+
             if lan_devices is None and wifi_devices is None:
                 return None
 
@@ -733,6 +742,48 @@ class zteClient:
         except Exception as e:
             _LOGGER.error("Error getting device response: %s", e)
             return None
+
+    def _get_dashboard_devices(
+        self, tag: str
+    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        """Read both F6600P client tables after reopening the dashboard."""
+        if self.session is None:
+            return None, None
+        try:
+            # Match the browser's dashboard flow. No quick-setup (Wi-Fi keys) request.
+            view = self.session.get(
+                f"{self.base_url}/", verify=self.verify_ssl, timeout=10
+            )
+            view.raise_for_status()
+            url = f"{self.base_url}/?_type=menuData&_tag={tag}&_={self.get_guid()}"
+            response = self.session.get(url, verify=self.verify_ssl, timeout=10)
+            self.log_request(response)
+            response.raise_for_status()
+            xml = self._parse_response(response.text)
+            if xml.tag != "ajax_response_xml_root":
+                raise ValueError("Unexpected dashboard response format")
+            error = xml.findtext("IF_ERRORSTR")
+            if error and error not in ("SUCC", "SUCCESS", "OK"):
+                raise ValueError(f"Router error: {error}")
+            lan_node = "OBJ_ACCESSDEV_INFO_ID"
+            wifi_node = "OBJ_WLAN_AD_ID"
+            lan = (
+                self.parse_devices(response.text, lan_node, "LAN")
+                if xml.find(lan_node) is not None else None
+            )
+            wifi = (
+                self.parse_devices(response.text, wifi_node, "WLAN")
+                if xml.find(wifi_node) is not None else None
+            )
+            if lan is None and wifi is None:
+                raise ValueError("No client tables in dashboard response")
+            self.statusmsg = "OK"
+            _LOGGER.debug("Read F6600P dashboard client tables")
+            return lan, wifi
+        except (requests.RequestException, ValueError, ET.ParseError) as exc:
+            self.statusmsg = f"Failed to get dashboard devices: {exc}"
+            _LOGGER.warning("%s", self.statusmsg)
+            return None, None
 
     def _get_goform_hostname_map(self) -> dict[str, str]:
         """Fetch user-customized MAC -> hostname overrides on goform routers."""
@@ -2423,6 +2474,12 @@ class zteClient:
                                 except ValueError:
                                     device_info["ConnectTime"] = pvalue
                             elif pname == "AliasName":  # Contains the LAN port.
+                                device_info["Port"] = pvalue
+                            elif (
+                                pname == "SSIDName"
+                                and network_type == "WLAN"
+                                and not device_info["Port"]
+                            ):
                                 device_info["Port"] = pvalue
                             elif (
                                 pname in ("Layer1Interface", "SSID")

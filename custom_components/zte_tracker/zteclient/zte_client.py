@@ -384,7 +384,15 @@ class zteClient:
             )
             return
 
-        if self.mesh_topology or self.paths.get("tag_dashboard_devices"):
+        dashboard = self.paths.get("tag_dashboard_devices")
+        xhr_headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"{self.base_url}/",
+        }
+        if dashboard:
+            # Match the F6600P probe, including headers on the initial page load.
+            self.session.headers.update(xhr_headers)
+        if self.mesh_topology or dashboard:
             # Topology and dashboard reads use browser-style cookies and XHR headers.
             try:
                 self.session.get(
@@ -393,12 +401,8 @@ class zteClient:
             except Exception:
                 pass  # Best-effort; login will fail later if unreachable
 
-            self.session.headers.update(
-                {
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Referer": f"{self.base_url}/",
-                }
-            )
+            if not dashboard:
+                self.session.headers.update(xhr_headers)
 
     def _login_goform(self) -> bool:
         """Authenticate against ZTE goform JSON API (e.g. G5B)."""
@@ -717,16 +721,17 @@ class zteClient:
     def get_devices_response(self) -> list[dict[str, Any]] | None:
         """Get the list of devices with connection reuse optimization."""
         try:
-            lan_devices = self.get_lan_devices()
-            wifi_devices = self.get_wifi_devices()
-
+            lan_devices = wifi_devices = None
             tag = self.paths.get("tag_dashboard_devices")
-            if tag and (lan_devices is None or wifi_devices is None):
-                dashboard_lan, dashboard_wifi = self._get_dashboard_devices(tag)
-                if lan_devices is None:
-                    lan_devices = dashboard_lan
-                if wifi_devices is None:
-                    wifi_devices = dashboard_wifi
+            if tag:
+                # Use the dashboard before any legacy menu navigation. On newer
+                # F6600P firmware it works directly after login but can return
+                # SessionTimeout after the legacy client requests have failed.
+                lan_devices, wifi_devices = self._get_dashboard_devices(tag)
+            if lan_devices is None:
+                lan_devices = self.get_lan_devices()
+            if wifi_devices is None:
+                wifi_devices = self.get_wifi_devices()
 
             if lan_devices is None and wifi_devices is None:
                 return None
@@ -754,6 +759,7 @@ class zteClient:
             view = self.session.get(
                 f"{self.base_url}/", verify=self.verify_ssl, timeout=10
             )
+            self.log_request(view)
             view.raise_for_status()
             url = f"{self.base_url}/?_type=menuData&_tag={tag}&_={self.get_guid()}"
             response = self.session.get(url, verify=self.verify_ssl, timeout=10)

@@ -256,21 +256,27 @@ def test_get_devices_response_combines_sources_and_handles_errors() -> None:
     assert client.get_devices_response() is None
 
 
-@pytest.mark.parametrize("lan_failed", [True, False])
-def test_f6600p_dashboard_fills_failed_client_tables(lan_failed) -> None:
+@pytest.mark.parametrize("dashboard_lan", [True, False])
+def test_f6600p_tries_dashboard_before_legacy_client_tables(dashboard_lan) -> None:
     client = _make_client("F6600P")
     client.session = MagicMock()
     legacy_devices = [{"MACAddress": "AA:BB:CC:00:00:03"}]
-    client.get_lan_devices = Mock(return_value=None if lan_failed else legacy_devices)
+    client.get_lan_devices = Mock(return_value=legacy_devices)
     client.get_wifi_devices = Mock(return_value=None)
+    calls = Mock()
+    calls.attach_mock(client.session.get, "get")
+    calls.attach_mock(client.get_lan_devices, "legacy_lan")
+    lan_table = (
+        "<OBJ_ACCESSDEV_INFO_ID><Instance>"
+        "<ParaName>MACAddress</ParaName><ParaValue>aa:bb:cc:00:00:01</ParaValue>"
+        "<ParaName>InterfaceClass</ParaName><ParaValue>Ethernet</ParaValue>"
+        "</Instance></OBJ_ACCESSDEV_INFO_ID>"
+    )
     client.session.get.side_effect = [
         _response(),
         _response(text=(
             "<ajax_response_xml_root><IF_ERRORSTR>SUCC</IF_ERRORSTR>"
-            "<OBJ_ACCESSDEV_INFO_ID><Instance>"
-            "<ParaName>MACAddress</ParaName><ParaValue>aa:bb:cc:00:00:01</ParaValue>"
-            "<ParaName>InterfaceClass</ParaName><ParaValue>Ethernet</ParaValue>"
-            "</Instance></OBJ_ACCESSDEV_INFO_ID>"
+            f"{lan_table if dashboard_lan else ''}"
             "<OBJ_WLAN_AD_ID><Instance>"
             "<ParaName>MACAddress</ParaName><ParaValue>aa:bb:cc:00:00:02</ParaValue>"
             "<ParaName>InterfaceClass</ParaName><ParaValue>5GHz</ParaValue>"
@@ -281,11 +287,15 @@ def test_f6600p_dashboard_fills_failed_client_tables(lan_failed) -> None:
 
     lan, wifi = client.get_devices_response()
 
-    if lan_failed:
+    if dashboard_lan:
         assert lan["MACAddress"] == "AA:BB:CC:00:00:01"
         assert lan["NetworkType"] == "LAN"
+        client.get_lan_devices.assert_not_called()
+        assert [call[0] for call in calls.mock_calls] == ["get", "get"]
     else:
         assert lan == legacy_devices[0]
+        assert [call[0] for call in calls.mock_calls] == ["get", "get", "legacy_lan"]
+    client.get_wifi_devices.assert_not_called()
     assert wifi["MACAddress"] == "AA:BB:CC:00:00:02"
     assert wifi["NetworkType"] == "WLAN"
     assert wifi["Port"] == "Test Wi-Fi"
@@ -295,30 +305,31 @@ def test_f6600p_dashboard_fills_failed_client_tables(lan_failed) -> None:
     assert data.startswith(f"{root}?_type=menuData&_tag=bch_deviceinfo_lua.lua&_=")
 
 
-@pytest.mark.parametrize("model, legacy_result", [("F6600P", []), ("F6745Q", None)])
-def test_dashboard_not_used_for_successful_legacy_reads_or_other_models(model, legacy_result) -> None:
-    client = _make_client(model)
+def test_dashboard_not_used_for_other_models() -> None:
+    client = _make_client("F6745Q")
     client.session = MagicMock()
-    client.get_lan_devices = Mock(return_value=legacy_result)
-    client.get_wifi_devices = Mock(return_value=legacy_result)
+    client.get_lan_devices = Mock(return_value=None)
+    client.get_wifi_devices = Mock(return_value=None)
 
-    assert client.get_devices_response() == legacy_result
+    assert client.get_devices_response() is None
     client.session.get.assert_not_called()
 
 
 @pytest.mark.parametrize("error", ["SessionTimeout", "SUCC"])
-def test_f6600p_dashboard_error_or_missing_tables_is_not_an_empty_device_list(error) -> None:
+@pytest.mark.parametrize("legacy_result", [None, [{"MACAddress": "AA:BB:CC:00:00:03"}]])
+def test_f6600p_tries_legacy_tables_when_dashboard_returns_no_data(error, legacy_result) -> None:
     client = _make_client("F6600P")
     client.session = MagicMock()
-    client.get_lan_devices = Mock(return_value=None)
+    client.get_lan_devices = Mock(return_value=legacy_result)
     client.get_wifi_devices = Mock(return_value=None)
     client.session.get.side_effect = [
         _response(),
         _response(text=f"<ajax_response_xml_root><IF_ERRORSTR>{error}</IF_ERRORSTR></ajax_response_xml_root>"),
     ]
 
-    assert client.get_devices_response() is None
-    assert "Failed to get dashboard devices" in client.statusmsg
+    assert client.get_devices_response() == legacy_result
+    client.get_lan_devices.assert_called_once_with()
+    client.get_wifi_devices.assert_called_once_with()
 
 
 def test_get_lan_devices_uses_menu_view_and_reports_failures() -> None:
